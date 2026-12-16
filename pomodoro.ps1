@@ -1,32 +1,31 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Pomodoro timer for Windows. Press P to pause or resume, S to skip, Q to quit.
+  Simple, robust Pomodoro timer for Windows (no admin rights).
 .DESCRIPTION
-  Only completed work sessions count toward long breaks and focus time.
-  Skipping work starts a short break. Breaks run even while Windows is locked.
+  Runs a 25-minute work session, then a 5-minute break, and every 4th break becomes 15 min.
+  Tray icon with Pause/Resume, Skip, Quit.  Console keyboard: P, S, Q.
+  Locks the workstation after each work session by default (-NoLockScreen to disable).  Logs sessions to CSV.
 .PARAMETER WorkMinutes
-  Focus duration (default 25).
+  Focus period length (default 25).
 .PARAMETER ShortBreakMinutes
-  Short break duration (default 5).
+  Short break length (default 5).
 .PARAMETER LongBreakMinutes
-  Long break duration (default 15).
+  Long break length (default 15).
 .PARAMETER LongBreakEvery
-  Completed sessions per long break (default 4).
+  How many work sessions before a long break (default 4).
 .PARAMETER LogPath
-  Optional CSV event log.
+  Optional CSV log file path. Logging is disabled unless this is supplied.
 .PARAMETER NoSound
-  Disable timer sounds.
+  Disable beep sounds.
 .PARAMETER NoTray
-  Use only the console.
-.PARAMETER LockScreen
-  Request a workstation lock when work expires. The timer warns 30 seconds before expiry.
+  Disable tray icon.
 .PARAMETER NoLockScreen
-  Compatibility switch. Locking is already off by default.
+  Disable locking the workstation after each work block (locking is on by default).
 .EXAMPLE
-  .\pomodoro.ps1 -WorkMinutes 50 -ShortBreakMinutes 10 -LockScreen
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./pomodoro.ps1 -WorkMinutes 30 -NoLockScreen
 #>
-[CmdletBinding(DefaultParameterSetName = 'Default')]
+
 param(
     [ValidateRange(1, 120)][int]$WorkMinutes       = 25,
     [ValidateRange(1, 60)][int]$ShortBreakMinutes = 5,
@@ -35,333 +34,244 @@ param(
     [string]$LogPath,
     [switch]$NoSound,
     [switch]$NoTray,
-    [Parameter(ParameterSetName = 'Lock')][switch]$LockScreen,
-    [Parameter(ParameterSetName = 'Default')][switch]$NoLockScreen
+    [switch]$NoLockScreen
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+
+# ----- globals --------------------------------------------------------
 $script:PomodoroCount = 0
-$script:SkippedCount = 0
-$script:TrayIcon = $null
-$script:TrayAction = $null
+$script:TotalWorkSec  = 0
+$script:SessionStart  = $null
+$script:TrayIcon      = $null
+$script:TrayAction    = $null
+
 $script:LoggingEnabled = -not [string]::IsNullOrWhiteSpace($LogPath)
 
+# ----- logging (never fatal) ------------------------------------------
 function Write-Log([string]$Event, [string]$Phase = '', [string]$Detail = '') {
     if (-not $script:LoggingEnabled) { return }
     try {
-        [pscustomobject]@{
+        $row = [pscustomobject]@{
             Timestamp = (Get-Date).ToString('s')
             Event     = $Event
             Phase     = $Phase
             Count     = $script:PomodoroCount
             Detail    = $Detail
-        } | Export-Csv -LiteralPath $LogPath -NoTypeInformation -Append -Encoding UTF8
-    } catch {
-        $script:LoggingEnabled = $false
-        Write-Warning "Logging disabled. Cannot write '$LogPath'. $_"
-    }
-}
-
-function Format-Countdown([int]$Seconds) {
-    # TimeSpan's mm component wraps at 60 minutes.
-    '{0:00}:{1:00}' -f [Math]::Floor($Seconds / 60), ($Seconds % 60)
-}
-
-function Format-Duration([long]$Seconds) {
-    '{0}h {1:00}m' -f [Math]::Floor($Seconds / 3600), [Math]::Floor(($Seconds % 3600) / 60)
-}
-
-# ----- Windows integration --------------------------------------------
-function Initialize-Desktop {
-    if ('Pomodoro.Desktop' -as [type]) { return }
-    Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-
-namespace Pomodoro {
-    public static class Desktop {
-        [DllImport("user32.dll")]
-        public static extern bool LockWorkStation();
-
-        [DllImport("wtsapi32.dll", ExactSpelling = true)]
-        private static extern bool WTSQuerySessionInformationW(IntPtr server,
-            int session, int infoClass, out IntPtr buffer, out int bytes);
-
-        [DllImport("wtsapi32.dll")]
-        private static extern void WTSFreeMemory(IntPtr buffer);
-
-        // WTSINFOEXW begins with Level, then an 8-byte-aligned level 1 union.
-        // Read only its SessionState and SessionFlags fields.
-        public static bool? IsUnlocked() {
-            const int CurrentSession = -1, SessionInfoEx = 25;
-            const int Active = 0, Unlocked = 1;
-            IntPtr data;
-            int bytes;
-            if (!WTSQuerySessionInformationW(IntPtr.Zero, CurrentSession,
-                    SessionInfoEx, out data, out bytes)) return null;
-            try {
-                if (bytes < 20 || Marshal.ReadInt32(data) != 1) return null;
-                int state = Marshal.ReadInt32(data, 12);
-                int flags = Marshal.ReadInt32(data, 16);
-                if (flags != 0 && flags != Unlocked) return null;
-                return state == Active && flags == Unlocked;
-            } finally {
-                WTSFreeMemory(data);
-            }
         }
-    }
-}
-'@
-}
-
-function Get-DesktopReady {
-    try { return [Pomodoro.Desktop]::IsUnlocked() } catch { return $null }
-}
-
-function Request-ScreenLock {
-    try {
-        if ([Pomodoro.Desktop]::LockWorkStation()) {
-            # Windows starts the operation asynchronously.
-            Write-Log 'LOCK_REQUESTED' 'WORK'
-            return
-        }
+        $row | Export-Csv $LogPath -NoTypeInformation -Append
     } catch { }
-    Write-Log 'LOCK_FAILED' 'WORK'
-    Write-Warning 'Could not request a workstation lock. The break will continue.'
 }
 
-function Send-Sound([string]$Phase) {
+# ----- sound (never fatal) --------------------------------------------
+# Pattern is an array of @(frequency, durationMs) pairs.
+function Send-Beep([int[][]]$Pattern) {
     if ($NoSound) { return }
     try {
-        # SystemSound.Play returns immediately.
-        if ($Phase -eq 'WORK') { [System.Media.SystemSounds]::Asterisk.Play() }
-        else { [System.Media.SystemSounds]::Exclamation.Play() }
+        foreach ($tone in $Pattern) {
+            [Console]::Beep($tone[0], $tone[1])
+        }
     } catch { }
 }
 
+# ----- notification ----------------------------------------------------
 function Show-Notification([string]$Title, [string]$Body) {
     if ($script:TrayIcon) {
         try {
-            $script:TrayIcon.ShowBalloonTip(5000, $Title, $Body, 'Info')
-            return
+            $script:TrayIcon.BalloonTipTitle = $Title
+            $script:TrayIcon.BalloonTipText  = $Body
+            $script:TrayIcon.BalloonTipIcon  = 'Info'
+            $script:TrayIcon.ShowBalloonTip(5000)
         } catch { }
+    } else {
+        Write-Host "`n  [$Title] $Body`n" -ForegroundColor Yellow
     }
-    Write-Host "  [$Title] $Body" -ForegroundColor Yellow
 }
 
+# ----- tray icon -------------------------------------------------------
 function Initialize-Tray {
     if ($NoTray) { return }
     try {
-        Add-Type -AssemblyName System.Windows.Forms
-        Add-Type -AssemblyName System.Drawing
-        $script:TrayIcon = New-Object System.Windows.Forms.NotifyIcon
-        $script:TrayIcon.Text = 'Pomodoro'
-        $script:TrayIcon.Icon = [System.Drawing.SystemIcons]::Application
+        $script:TrayIcon = New-Object System.Windows.Forms.NotifyIcon -Property @{
+            Text    = 'Pomodoro'
+            Icon    = [System.Drawing.SystemIcons]::Application
+            Visible = $true
+        }
         $menu = New-Object System.Windows.Forms.ContextMenuStrip
-        $script:TrayIcon.ContextMenuStrip = $menu
-        $menu.Items.Add('Pause').Add_Click({ $script:TrayAction = 'p' })
-        $menu.Items.Add('Skip').Add_Click({ $script:TrayAction = 's' })
+        $menu.Items.Add('Pause / Resume').Add_Click({ $script:TrayAction = 'PAUSE' })
+        $menu.Items.Add('Skip').Add_Click({ $script:TrayAction = 'SKIP' })
         [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
-        $menu.Items.Add('Quit').Add_Click({ $script:TrayAction = 'q' })
-        $script:TrayIcon.Visible = $true
-    } catch {
-        Remove-Tray
-        Write-Warning "Tray unavailable. Use P, S and Q in the console. $_"
-    }
+        $menu.Items.Add('Quit').Add_Click({ $script:TrayAction = 'QUIT' })
+        $script:TrayIcon.ContextMenuStrip = $menu
+    } catch { $script:TrayIcon = $null }
+}
+
+function Update-TrayTip([string]$Phase, [int]$RemainSec) {
+    if (-not $script:TrayIcon) { return }
+    try {
+        $r   = [TimeSpan]::FromSeconds($RemainSec).ToString('mm\:ss')
+        $tip = "Pomodoro - $Phase $r  (#$($script:PomodoroCount))"
+        $script:TrayIcon.Text = $tip.Substring(0, [Math]::Min(63, $tip.Length))
+    } catch { }
 }
 
 function Remove-Tray {
     if ($script:TrayIcon) {
-        $menu = $script:TrayIcon.ContextMenuStrip
-        $script:TrayIcon.Visible = $false
-        $script:TrayIcon.Dispose()
-        if ($menu) { $menu.Dispose() }
+        try { $script:TrayIcon.Visible = $false; $script:TrayIcon.Dispose() } catch { }
         $script:TrayIcon = $null
     }
 }
 
-function Set-Status([string]$Status, [string]$Action, [bool]$CanSkip) {
-    if ($script:TrayIcon) {
-        $menu = $script:TrayIcon.ContextMenuStrip
-        $menu.Items[0].Enabled = $Action -ne ''
-        $menu.Items[0].Text = if ($Action) { $Action } else { 'Resume' }
-        $menu.Items[1].Enabled = $CanSkip
-        $tip = "Pomodoro - $Status"
-        $script:TrayIcon.Text = $tip.Substring(0, [Math]::Min(63, $tip.Length))
-    }
-    try { $Host.UI.RawUI.WindowTitle = "Pomodoro | $Status" } catch { }
-}
-
-function Read-Action {
-    if ($script:TrayIcon) {
-        [System.Windows.Forms.Application]::DoEvents()
-        if ($script:TrayAction) {
-            $key = $script:TrayAction
-            $script:TrayAction = $null
-            return $key
-        }
-    }
-    try {
-        if ([Console]::KeyAvailable) { return [Console]::ReadKey($true).KeyChar.ToString() }
-    } catch { }
-}
-
 # ----- countdown engine ------------------------------------------------
+# Classic ASCII bar, e.g. [##############----------------]
+function Format-ProgressBar([int]$Percent, [int]$Width = 30) {
+    $filled = [Math]::Max(0, [Math]::Min($Width, [int][Math]::Round($Width * $Percent / 100)))
+    '[' + ('#' * $filled) + ('-' * ($Width - $filled)) + ']'
+}
+
 function Start-Countdown([string]$Phase, [int]$Seconds) {
-    $clock = [Diagnostics.Stopwatch]::StartNew()
-    $warned = $false
-    $lastStatus = ''
-    $number = $script:PomodoroCount + $script:SkippedCount
-    if ($Phase -eq 'WORK') { $number++ }
+    $deadline     = (Get-Date).AddSeconds($Seconds)
+    $paused       = $false
+    $frozenRemain = 0
+
     while ($true) {
-        $key = Read-Action
-        if ($key -eq 'q') { Write-Host ''; return 'QUIT' }
-        if ($key -eq 's') { Write-Host ''; return 'SKIP' }
-        $remain = [Math]::Max(0, $Seconds - [int][Math]::Floor($clock.Elapsed.TotalSeconds))
-        if ($key -eq 'p' -and $remain -gt 0) {
-            if ($clock.IsRunning) {
-                $clock.Stop()
-                Write-Log 'PAUSE' $Phase
-            } else {
-                $clock.Start()
-                Write-Log 'RESUME' $Phase
+        try { [System.Windows.Forms.Application]::DoEvents() } catch { }
+
+        if ($paused) {
+            $remain = $frozenRemain
+        } else {
+            $remain = [int][Math]::Ceiling(($deadline - (Get-Date)).TotalSeconds)
+            if ($remain -lt 0) { $remain = 0 }
+        }
+
+        $displayPhase = if ($paused) { 'PAUSED' } else { $Phase }
+        $percent = [Math]::Max(0, [Math]::Min(100, [int][Math]::Floor((1 - $remain / $Seconds) * 100)))
+        $r = [TimeSpan]::FromSeconds($remain).ToString('mm\:ss')
+
+        $bar  = Format-ProgressBar -Percent $percent
+        $line = "  {0,-6} {1}  {2,3}%  {3}  (#{4})" -f $displayPhase, $bar, $percent, $r, $script:PomodoroCount
+        # Pad past the longest possible line ('SHORT BREAK' ~65 chars) so a
+        # shrinking label (e.g. SHORT BREAK -> PAUSED) leaves no residue.
+        Write-Host ("`r" + $line.PadRight(70)) -NoNewline
+        Update-TrayTip -Phase $displayPhase -RemainSec $remain
+        try { $Host.UI.RawUI.WindowTitle = "Pomodoro | $displayPhase $r (#$($script:PomodoroCount))" } catch { }
+
+        if (-not $paused -and $remain -le 0) {
+            Write-Host ''
+            return 'DONE'
+        }
+
+        # keyboard input
+        $key = $null
+        try { if ([Console]::KeyAvailable) { $key = [Console]::ReadKey($true).KeyChar } } catch { }
+        # tray menu actions
+        if ($script:TrayAction) {
+            $key = switch ($script:TrayAction) {
+                'PAUSE' { 'p' } 'SKIP' { 's' } 'QUIT' { 'q' }
+            }
+            $script:TrayAction = $null
+        }
+
+        switch ($key) {
+            'p' {
+                if ($paused) {
+                    $deadline = (Get-Date).AddSeconds($frozenRemain)
+                    $paused   = $false
+                    Write-Log -Event 'RESUME' -Phase $Phase
+                } else {
+                    $frozenRemain = $remain
+                    $paused       = $true
+                    Write-Log -Event 'PAUSE' -Phase $Phase
+                }
+            }
+            's' {
+                Write-Log -Event 'SKIP' -Phase $Phase
+                Write-Host ''
+                return 'SKIP'
+            }
+            'q' {
+                Write-Host ''
+                return 'QUIT'
             }
         }
 
-        $label = if ($clock.IsRunning) { $Phase } else { "PAUSED $Phase" }
-        $action = if ($clock.IsRunning) { 'Pause' } else { 'Resume' }
-        $time = Format-Countdown $remain
-        $status = "$label $time (#$number)"
-        if ($status -ne $lastStatus) {
-            $percent = [int][Math]::Floor(100 * ($Seconds - $remain) / $Seconds)
-            $filled = [int][Math]::Floor($percent / 4)
-            $bar = '[' + ('#' * $filled) + ('-' * (25 - $filled)) + ']'
-            $line = "  $status  $bar  $percent%"
-            Write-Host ("`r" + $line.PadRight(72)) -NoNewline
-            Set-Status $status $action $true
-            $lastStatus = $status
-        }
-        if ($remain -eq 0) { Write-Host ''; return 'DONE' }
-        if ($LockScreen -and $Phase -eq 'WORK' -and $clock.IsRunning -and
-            -not $warned -and $remain -le 30) {
-            $warned = $true
-            Write-Host ''
-            $message = "Windows will lock in $time. P pauses, S skips without locking."
-            Write-Host "  $message" -ForegroundColor Yellow
-            if ($script:TrayIcon) { Show-Notification 'Lock warning' $message }
-            Send-Sound 'WARNING'
-            $lastStatus = ''
-        }
-        Start-Sleep -Milliseconds 100
-    }
-}
-
-function Wait-ForDesktop {
-    $lastMessage = ''
-    while ($true) {
-        $ready = Get-DesktopReady
-        if ($ready) { return $true }
-        $manual = $null -eq $ready
-        $action = if ($manual) { 'Resume' } else { '' }
-        $message = if ($manual) { 'Cannot check Windows session. Press P to start work.' }
-                   else { 'Waiting for Windows unlock' }
-        if ($message -ne $lastMessage) {
-            Set-Status $message $action $false
-            Write-Host "  $message" -ForegroundColor Yellow
-            Write-Log 'WAIT_FOR_DESKTOP' 'WORK' $message
-            $lastMessage = $message
-        }
-        $key = Read-Action
-        if ($key -eq 'q') { return $false }
-        if ($manual -and $key -eq 'p') { return $true }
         Start-Sleep -Milliseconds 250
     }
 }
 
+# ----- main session ----------------------------------------------------
 function Start-Pomodoro {
-    $script:PomodoroCount = 0
-    $script:SkippedCount = 0
-    $session = [Diagnostics.Stopwatch]::StartNew()
-    $originalTitle = $null
-    try { $originalTitle = $Host.UI.RawUI.WindowTitle } catch { }
-    try {
-        Initialize-Tray
-        Write-Host "  Pomodoro | Work $WorkMinutes min | Short $ShortBreakMinutes min | Long $LongBreakMinutes min every $LongBreakEvery completed"
-        Write-Host '  [P] Pause/resume   [S] Skip   [Q] Quit'
-        if ($script:TrayIcon) { Write-Host '  Right-click the tray icon for controls.' }
-        if ($LockScreen) { Write-Host '  Auto-lock ON after completed work.' -ForegroundColor Yellow }
-        else { Write-Host '  Auto-lock OFF' }
-        Write-Log 'SESSION_START'
+    $lockEnabled = -not $NoLockScreen
+    Write-Host "`n  Pomodoro Timer  --  Work: ${WorkMinutes}m  |  Short: ${ShortBreakMinutes}m  |  Long: ${LongBreakMinutes}m (every $LongBreakEvery)`n  Keys: [P]ause  [S]kip  [Q]uit`n  Tray: right-click`n  Lock: $(if($lockEnabled){'ON'}else{'OFF'})`n" -ForegroundColor DarkGray
 
+    $script:SessionStart = Get-Date
+    Initialize-Tray
+    Write-Log -Event 'SESSION_START'
+
+    try {
         while ($true) {
-            Write-Log 'PHASE_START' 'WORK'
-            Send-Sound 'WORK'
-            $result = Start-Countdown 'WORK' ($WorkMinutes * 60)
+            # Work phase
+            Write-Log -Event 'PHASE_START' -Phase 'WORK'
+            Send-Beep @(@(700,200),@(900,200),@(1100,300))
+
+            $result = Start-Countdown -Phase 'WORK' -Seconds ($WorkMinutes * 60)
             if ($result -eq 'QUIT') { break }
 
-            $completed = $result -eq 'DONE'
-            if ($completed) {
-                $script:PomodoroCount++
-                $notice = "Completed $($script:PomodoroCount). Focus time $(Format-Duration ($script:PomodoroCount * $WorkMinutes * 60))."
-            } else {
-                $script:SkippedCount++
-                $notice = 'Work skipped. Taking a short break.'
-            }
-            Write-Log "WORK_$result" 'WORK' "count=$($script:PomodoroCount)"
+            # Skipped work sessions still count toward the long-break cadence;
+            # only completed ones add to TotalWorkSec below.
+            $script:PomodoroCount++
+            if ($result -eq 'DONE') { $script:TotalWorkSec += ($WorkMinutes * 60) }
+            Write-Log -Event "WORK_$result" -Detail "count=$($script:PomodoroCount)"
 
-            if ($completed -and ($script:PomodoroCount % $LongBreakEvery) -eq 0) {
-                $breakName = 'LONG BREAK'
-                $breakSec = $LongBreakMinutes * 60
-            } else {
-                $breakName = 'SHORT BREAK'
-                $breakSec = $ShortBreakMinutes * 60
-            }
-            Show-Notification $breakName $notice
-            if ($completed -and $LockScreen) { Request-ScreenLock }
+            # Break phase
+            $isLong    = ($script:PomodoroCount % $LongBreakEvery) -eq 0
+            $breakName = if ($isLong) { 'LONG BREAK' }  else { 'SHORT BREAK' }
+            $breakSec  = if ($isLong) { $LongBreakMinutes * 60 } else { $ShortBreakMinutes * 60 }
+            $breakBeep = if ($isLong) { @(@(500,200),@(600,200),@(800,400)) } else { @(@(600,150),@(600,150),@(800,250)) }
 
-            Write-Log 'PHASE_START' $breakName
-            Send-Sound $breakName
-            $result = Start-Countdown $breakName $breakSec
+            if ($lockEnabled) {
+                Write-Log -Event 'SCREEN_LOCKED'
+                try { rundll32.exe user32.dll,LockWorkStation } catch { }
+            } else {
+                $wt = [TimeSpan]::FromSeconds($script:TotalWorkSec).ToString('h\h\ mm\m')
+                Show-Notification -Title $breakName `
+                    -Body "Pomodoro #$($script:PomodoroCount) done!`n$breakName`nTotal focus: $wt"
+            }
+
+            Write-Log -Event 'PHASE_START' -Phase $breakName
+            Send-Beep $breakBeep
+
+            $result = Start-Countdown -Phase $breakName -Seconds $breakSec
             if ($result -eq 'QUIT') { break }
-            Write-Log "BREAK_$result" $breakName
-            if (-not (Wait-ForDesktop)) { break }
-            Show-Notification 'WORK' "Break over. Starting a $WorkMinutes-minute focus session."
+
+            Write-Log -Event "BREAK_$result" -Phase $breakName
+            Show-Notification -Title 'WORK' `
+                -Body "Break over! Session #$($script:PomodoroCount + 1) starting."
         }
-    } finally {
-        Write-Log 'SESSION_END' '' "skipped=$($script:SkippedCount)"
+    }
+    finally {
+        Write-Log -Event 'SESSION_END'
+        Send-Beep @(@(800,150),@(1000,150),@(1200,300))
         Remove-Tray
-        if ($null -ne $originalTitle) {
-            try { $Host.UI.RawUI.WindowTitle = $originalTitle } catch { }
-        }
-        $elapsed = Format-Duration ([Math]::Floor($session.Elapsed.TotalSeconds))
-        $focus = Format-Duration ($script:PomodoroCount * $WorkMinutes * 60)
-        Write-Host "`n  Completed: $($script:PomodoroCount) | Skipped: $($script:SkippedCount) | Focus: $focus | Session: $elapsed"
-        if ($script:LoggingEnabled) { Write-Host "  Log: $LogPath" }
+
+        $elapsed  = ((Get-Date) - $script:SessionStart).ToString('h\h\ mm\m')
+        $workTime = [TimeSpan]::FromSeconds($script:TotalWorkSec).ToString('h\h\ mm\m')
+        $logPart  = if ($script:LoggingEnabled) { "  |  Log: $LogPath" } else { '' }
+        Write-Host "`n  Done.  Pomodoros: $($script:PomodoroCount)  |  Focus: $workTime  |  Session: $elapsed$logPart`n" -ForegroundColor DarkGray
     }
 }
 
-function Start-TimerInstance {
-    # Keep the handle open for the session. No thread ownership or abandoned mutex.
-    $created = $false
-    $mutex = [Threading.Mutex]::new($false, 'Local\Odinokov.Pomodoro', [ref]$created)
-    try {
-        if (-not $created) {
-            Write-Warning 'Pomodoro is already running in this Windows session.'
-            return
-        }
-        try { Initialize-Desktop } catch {
-            if ($LockScreen) { throw "Cannot enable -LockScreen. $_" }
-            Write-Warning 'Windows session detection unavailable. Press P after each break.'
-        }
-        Start-Pomodoro
-    } finally {
-        $mutex.Dispose()
-    }
+# ----- entry point -----------------------------------------------------
+try {
+    Start-Pomodoro
 }
-
-# Dot-sourcing loads the functions for tests without launching a timer.
-if ($MyInvocation.InvocationName -ne '.') {
-    Start-TimerInstance
+catch {
+    Write-Host "`n  FATAL: $_" -ForegroundColor Red
+    Write-Host "  $($_.ScriptStackTrace)" -ForegroundColor DarkRed
+    Write-Host ""
+    Read-Host "  Press Enter to exit"
 }
